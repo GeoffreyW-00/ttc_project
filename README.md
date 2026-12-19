@@ -4,7 +4,7 @@
     <img src="https://img.shields.io/badge/CCDS-Project%20template-328F97?logo=cookiecutter" />
 </a>
 
-Analysis of crime and passenger-related delays on TTC services.
+Analysis of crime and passenger-related delays on TTC subway.
 
 ## Project Organization
 
