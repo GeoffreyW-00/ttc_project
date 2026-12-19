@@ -1,11 +1,14 @@
 import os
 import sqlite3
+import geojson
 from rapidfuzz import fuzz
 from ftfy import fix_text
+from pygeoif import geometry
 
 import numpy as np
 import pandas as pd
 import operator as op
+import re
 
 #___________________________________________________
 # Section 0 - Configuration
@@ -17,55 +20,25 @@ RAW_DIR = os.path.join(BASE_DIR, 'data', 'raw')
 PROCESSED_DIR = os.path.join(BASE_DIR, 'data', 'processed')
 DB_PATH = os.path.join(PROCESSED_DIR, "ttc_delays.db")
 
-services = ['Subway']
+service = 'Subway'
 
-#___________________________________________________
-# Section 1 - Load and Clean Files, Save to Database
-#___________________________________________________
-
-def get_delay_data(RAW_DIR, services: list) -> pd.DataFrame: #   <---------------------------------------- need to re-do for single CSV, 1 file, 1 dataframe
-    """Load TTC delay data from CSV file in directory to a dataframe"""
-    dfs = []
-    services = services
-    for dirpath, _, files in os.walk(RAW_DIR):
-        for filename in files:
-            for service in services:
-                if service in filename:
-                    service_path = os.path.join(dirpath, filename)
-                    service_df = pd.read_csv(service_path)
-                    service_df['Service'] = service
-                    dfs.append(service_df)
-    combined = pd.concat(dfs, axis=0)
-    combined['Year'] = pd.to_datetime(combined['Date']).dt.year
-    combined['Month'] = pd.to_datetime(combined['Date']).dt.month
-    combined['Day'] = pd.to_datetime(combined['Date']).dt.day
-    combined.drop(combined.columns[0], axis=1, inplace=True)
-
-    return combined
-
-
-def get_delay_codes(RAW_DIR) -> pd.DataFrame:
-    """Load TTC delay codes in directory to a dataframe"""
-    for dirpath, _, files in os.walk(RAW_DIR):
-        for filename in files:
-            if 'code' in filename.lower():
-                codes_path = os.path.join(dirpath, filename)
-                codes_df = pd.read_csv(codes_path)
-    return codes_df
-
-
-def tag_passenger_rltd_delays(delay_codes: pd.DataFrame) -> pd.DataFrame:
-    passenger_related = [
-        'passenger', 'assault', 'injured', 'ill','customer',
-        'graffiti','security','patron','robbery'
-        ]
-    pattern = '|'.join(passenger_related)
-
-    delay_codes['Passenger Related'] = delay_codes['DESCRIPTION'].str.contains(
-        pattern, case=False, na=False
-    )
-    
-    return delay_codes
+STATION_ABBREVIATIONS = {
+    "VMC": "VAUGHAN METROPOLITAN CENTRE",
+    "VAUGHAN MC": "VAUGHAN METROPOLITAN CENTRE",
+    "VAUGHAN METRO CENTRE": "VAUGHAN METROPOLITAN CENTRE",
+    "NORTH YORK CTR": "NORTH YORK CENTRE",
+    "N YORK CTR": "NORTH YORK CENTRE",
+    "CEDARVALE": "EGLINTON WEST",  # Eglinton West station's newer name
+    "KILPING": "KIPLING",           # known typo in the raw TTC data
+    "LANDOWNE": "LANSDOWNE",        # known typo in the raw TTC data
+    "WILSO": "WILSON",              # known typo in the raw TTC data
+    "WISLON": "WILSON",             # known typo in the raw TTC data
+    "TMU": "DUNDAS",
+    "SHEPPARD": "SHEPPARD-YONGE",
+    "MAIN": "MAIN STREET",
+    "BD": "BLOOR-YONGE",
+    "BLOOR": "BLOOR-YONGE"
+}
 
 CANONICAL_STATIONS = [
     "VAUGHAN METROPOLITAN CENTRE", "HIGHWAY 407", "PIONEER VILLAGE", "YORK UNIVERSITY",
@@ -82,51 +55,92 @@ CANONICAL_STATIONS = [
     "VICTORIA PARK", "WARDEN", "KENNEDY", "BAYVIEW", "BESSARION", "LESLIE", "DON MILLS",
 ]
 
-STATION_ABBREVIATIONS = {
-    "VMC": "VAUGHAN METROPOLITAN CENTRE",
-    "VAUGHAN MC": "VAUGHAN METROPOLITAN CENTRE",
-    "VAUGHAN METRO CENTRE": "VAUGHAN METROPOLITAN CENTRE",
-    "NORTH YORK CTR": "NORTH YORK CENTRE",
-    "N YORK CTR": "NORTH YORK CENTRE",
-    "CEDARVALE": "EGLINTON WEST",  # Eglinton West station's newer name
-    "KILPING": "KIPLING",           # known typo in the raw TTC data
-    "LANDOWNE": "LANSDOWNE",        # known typo in the raw TTC data
-    "WILSO": "WILSON",              # known typo in the raw TTC data
-    "WISLON": "WILSON",             # known typo in the raw TTC data
-}
+#___________________________________________________
+# Load and Clean Files, Save to Database
+#___________________________________________________
 
-def clean_station_names(delay_data: pd.DataFrame, CANONICAL_STATIONS: list) -> pd.DataFrame:
-    """Clean station names"""
-    for idx, row in delay_data.iterrows():
-        x = row['Station']
-        x = x.replace('STATION', '')
-        matches = {}
-
-        if x in (STATION_ABBREVIATIONS.keys()):
-            delay_data.loc[idx, 'Cleaned Station'] = STATION_ABBREVIATIONS[x]
-
-        else:
-            for station in CANONICAL_STATIONS:
-                test = fuzz.ratio(x, station)
-                matches[station] = test
-
-            best = max(matches, key=matches.get)
-            delay_data.loc[idx, 'Cleaned Station'] = best
-    
-    return delay_data
-
-
-def get_crime_data(RAW_DIR, tag: list) -> pd.DataFrame:
-    """Load crime data from CSV file in directory to a dataframe"""
+def get_data(RAW_DIR, tag: str) -> pd.DataFrame: #good
+    """Load data in directory with matching tag to a dataframe"""
     for dirpath, _, files in os.walk(RAW_DIR):
         for filename in files:
-            if tag in filename:
-                data_path = os.path.join(dirpath, filename)
-                df = pd.read_csv(data_path)
+            if tag.lower() in filename.lower():
+                df_path = os.path.join(dirpath, filename)
+                df = pd.read_csv(df_path)
     return df
 
-        
-def get_crime_tables(crime_data: pd.DataFrame):
+
+def get_delay_data(RAW_DIR, service: str) -> pd.DataFrame: #good
+    """Load TTC delay data in directory to a dataframe"""
+    df = get_data(RAW_DIR, service)
+    df['Year'] = pd.to_datetime(df['Date']).dt.year
+    df['Month'] = pd.to_datetime(df['Date']).dt.month
+    df['Day'] = pd.to_datetime(df['Date']).dt.day
+    df.drop(df.columns[0], axis=1, inplace=True)
+    return df
+
+
+def get_station_coordinates(RAW_DIR, tag:str) -> pd.DataFrame:
+    """Get coordinates for stations from text file in csv format"""
+    df = get_data(RAW_DIR, tag)
+    df = df[df['stop_desc'].str.contains('Parent', na=False)]
+    df = df[['stop_name', 'stop_lat', 'stop_lon']]
+    return df
+
+
+def tag_passenger_delays(delay_codes: pd.DataFrame) -> pd.DataFrame: #good
+    passenger_related = [
+        'passenger', 'assault', 'injured', 'ill','customer',
+        'graffiti','security','patron','robbery'
+        ]
+    pattern = '|'.join(passenger_related)
+
+    delay_codes['Passenger Related'] = delay_codes['DESCRIPTION'].str.contains(
+        pattern, case=False, na=False
+    )
+    return delay_codes
+
+
+def check_abbreviations(text: str) -> str:
+    """Check abbreviations for exact match"""
+    for key, value in STATION_ABBREVIATIONS.items():
+        if key in text:
+            return value
+
+    return 'UNKNOWN'
+
+def check_station_names(text: str) -> str:
+    """Finds earliest station match, prioritizes longer names on ties"""
+    potential_matches = {}
+
+    for canonical_station in CANONICAL_STATIONS:
+        flag = re.search(r'\b' + re.escape(canonical_station) + r'\b', text)
+        if flag:
+            potential_matches[canonical_station] = (-flag.start(), len(canonical_station))
+
+    if potential_matches:
+        station = max(potential_matches, key=potential_matches.get)
+        return station
+
+    return 'UNKNOWN'
+
+
+def clean_station_name(text: str) -> str:
+    """Checks for matches in abbreviations and station names"""
+    if not isinstance(text, str) or not text.strip():
+        return 'UNKNOWN'
+
+    text = re.sub(r'[^A-Z0-9 -]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    
+    match = check_abbreviations(text)
+
+    if match == 'UNKNOWN':
+        match = check_station_names(text)
+
+    return match
+
+
+def split_crime_df(crime_data: pd.DataFrame): #good
     """Break crime dataset into multiple tables for further cleaning"""
    
     spatial = pd.DataFrame(
@@ -169,6 +183,42 @@ def wide_to_long(crime_data: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def to_snakecase(column_names: list) -> list:
+    """Convert columns to snakecase for sqlite3"""
+    snakes = []
+
+    for column_name in column_names:
+        column_name = column_name.lower()
+        x = column_name.split(' ')
+        x = '_'.join(x)
+        snakes.append(x)
+    return snakes
+
+
+def clean_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Fix encoding errors for string columns"""
+    string_cols = df.select_dtypes(include = ['object', 'string']).columns
+
+    for col in string_cols:
+        if 'code' not in col and 'station' not in col:
+            df[col] = df[col].apply(
+                lambda x: fix_text(x).strip()
+                if isinstance(x, str)
+                else x
+            )
+    return df
+
+
+def standardize_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Standardize strings and column headers of dataframe"""
+    column_names = to_snakecase(df.columns)
+    df.columns = column_names
+
+    cleaned_text_df = clean_text(df)
+
+    return cleaned_text_df
+
+
 def innitialize_database(DB_PATH: str):
     """Create database"""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -184,74 +234,36 @@ def load_table(conn: sqlite3.Connection, df: pd.DataFrame, table_name: str):
     df.to_sql(table_name, conn, if_exists='replace', index=False)
 
 
-def to_snakecase(column_names: list) -> list:
-    """Convert columns to snakecase for sqlite3"""
-    snakes = []
-
-    for column_name in column_names:
-        column_name = column_name.lower()
-        x = column_name.split(' ')
-        x = '_'.join(x)
-        snakes.append(x)
-
-    return snakes
 
 
-def clean_text(df: pd.DataFrame) -> pd.DataFrame:
-    """Fix encoding errors for string columns"""
-    string_cols = df.select_dtypes(include = ['object', 'string']).columns
+if __name__ == '__main__':
+    delay_df = get_delay_data(RAW_DIR, service)
+    delay_df['Original Station'] = delay_df['Station'].copy() # <-------------------------------------------for testing
+    delay_df['Station'] = delay_df['Station'].apply(clean_station_name)
+    
+    codes = tag_passenger_delays(get_data(RAW_DIR, 'code'))
+    codes.columns = [col.title() for col in codes.columns] #------------< maybe replace with snakecase function
 
-    for col in string_cols:
-        if 'code' not in col:
-            df[col] = df[col].apply(
-                lambda x: fix_text(x).strip().title()
-                if isinstance(x, str)
-                else x
-            )
-
-    return df
-
-
-def standardize_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Standardize strings and column headers of dataframe"""
-    column_names = to_snakecase(df.columns)
-    df.columns = column_names
-
-    cleaned_text_df = clean_text(df)
-
-    return cleaned_text_df
-
-# THIS WILL BE IN MAIN FUNCTION---------------------------------------------------------
-
-if __name__ == "__main__":
-    delay_df = get_delay_data(RAW_DIR, services)
-    delay_df = clean_station_names(delay_df, CANONICAL_STATIONS)
-    codes = tag_passenger_rltd_delays(get_delay_codes(RAW_DIR))
-    codes.columns = [col.title() for col in codes.columns]
-
-    delays_w_tags = pd.merge(delay_df, codes, on= 'Code', how='left')
+    delays_w_tags = pd.merge(delay_df, codes, on='Code', how='left')
     delays_w_tags = delays_w_tags[
-        [
-        'Date', 'Year', 'Month', 'Day', 'Time', 'Station',
-        'Cleaned Station', 'Code', 'Passenger Related',
-        'Description', 'Min Delay', 'Min Gap', 'Bound',
-        'Line', 'Vehicle', 'Service', '_Id'
+            [
+        'Date', 'Year', 'Month', 'Day', 'Time', 'Original Station', 'Station',
+        'Code', 'Passenger Related', 'Description', 'Min Delay',
+        'Min Gap', 'Bound', 'Line', 'Vehicle', '_Id'
+            ]
         ]
-     ]
 
-    snake_names = to_snakecase(delays_w_tags.columns)
-    delays_w_tags.columns = snake_names
-
-    raw_crime = get_crime_data(RAW_DIR, 'crime')
-    crime_counts, crime_rates, spatial = get_crime_tables(raw_crime)
-
+    crime_counts, crime_rates, spatial = split_crime_df(get_data(RAW_DIR, 'crime'))
     crime_counts = wide_to_long(crime_counts)
     crime_rates = wide_to_long(crime_rates)
 
+    station_coords = get_station_coordinates(RAW_DIR, 'stops')
+    station_coords['stop_name'] = station_coords['stop_name'].str.upper()
+
     conn = innitialize_database(DB_PATH)
 
-    dfs = [delays_w_tags, crime_counts, crime_rates, spatial]
-    table_names = ['delays', 'crime_counts', 'crime_rates', 'spatial']
+    dfs = [delays_w_tags, crime_counts, crime_rates, spatial, station_coords]
+    table_names = ['delays', 'crime_counts', 'crime_rates', 'spatial', 'station_coords']
 
     for df, table_name in zip(dfs, table_names):
         final = standardize_df(df)
@@ -259,36 +271,5 @@ if __name__ == "__main__":
 
     conn.commit()
     conn.close()
-    
-# THIS WILL BE IN MAIN FUNCTION---------------------------------------------------------
 
 
-## TESTING BLOCK ## ---------------------------------------------------------------
-
-# delay_df = get_delay_data(RAW_DIR, services)
-# delay_df = clean_station_names(delay_df, CANONICAL_STATIONS)
-# codes = tag_passenger_rltd_delays(get_delay_codes(RAW_DIR))
-# codes.columns = [col.title() for col in codes.columns]
-
-# delays_w_tags = pd.merge(delay_df, codes, on= 'Code', how='left')
-# delays_w_tags = delays_w_tags[
-#         [
-#         'Date', 'Year', 'Month', 'Day', 'Time', 'Station',
-#         'Cleaned Station', 'Code', 'Passenger Related',
-#         'Description', 'Min Delay', 'Min Gap', 'Bound',
-#         'Line', 'Vehicle', 'Service', '_Id',
-#         ]
-#      ]
-
-# x = clean_text(delays_w_tags)
-
-
-# print(x.head())
-
-
-## TESTING BLOCK ## ---------------------------------------------------------------
-
-
-# TO-DO (Next) <---------------
-
-# Build database with sqlite3 to prep for EDA
